@@ -24,6 +24,7 @@ from collections import deque
 import numpy as np
 
 from .my_common import *
+from .frontiers import detect_frontiers, cluster_frontiers
 
 
 class Agent(Node):
@@ -165,6 +166,10 @@ class Agent(Node):
         self.w = self.map_msg.info.width
 
         self.turn_dir = None
+
+        # Use the same distances when choosing and validating a target.
+        self.arrival_distance = self.map_msg.info.resolution
+        self.approach_distance = self.robot_size / 2 + WALL_MARGIN + self.map_msg.info.resolution
 
         # Current exploration target
         self.current_target = None
@@ -822,126 +827,47 @@ class Agent(Node):
         path.reverse()
 
         return path
-    
-    
-    
-    # Detection des frontières   
-    
-    def detect_frontiers(self):
-        """
-        Detect all frontier cells on the map.
 
-        A frontier is a free cell adjacent to at least
-        one unexplored cell (4-connectivity).
-        """
-
-        # 1. Identify free and unexplored cells
-        free_mask = (
-            (self.map >= 0)
-            & (self.map <= OCCUPANCY_FREE_THRESHOLD)
+    def cluster_center(self, cluster):
+        """Convert the mean grid position to world coordinates."""
+        info = self.map_msg.info
+        return (
+            info.origin.position.x + (np.mean(cluster[:, 1]) + 0.5) * info.resolution,
+            info.origin.position.y + (self.h - 0.5 - np.mean(cluster[:, 0])) * info.resolution
         )
 
-        unknown_mask = (
-            self.map == UNEXPLORED_SPACE_VALUE
-        )
+    def refresh_target(self, clusters):
+        """Keep the target only while it can still approach a frontier."""
+        if self.current_target is None:
+            return
 
-        # 2. Identify cells adjacent to unexplored space
-        adjacent_unknown = np.zeros_like(
-            unknown_mask,
-            dtype=bool
-        )
+        x, y = self.current_target
+        info = self.map_msg.info
+        res = info.resolution
+        if np.hypot(x - self.x, y - self.y) > self.arrival_distance:
+            # Targets are cell centres. Look for an actual frontier cell nearby,
+            # since the centre of a long cluster can move as the map changes.
+            col = (x - info.origin.position.x) / res - 0.5
+            row = self.h - 0.5 - (y - info.origin.position.y) / res
+            for cluster in clusters:
+                distances = np.hypot(cluster[:, 0] - row, cluster[:, 1] - col)
+                if distances.min() * res <= self.approach_distance:
+                    center = self.cluster_center(cluster)
+                    if not self.is_cluster_claimed(center):
+                        self.current_cluster_center = center
+                        return
 
-        # Neighbour above
-        adjacent_unknown[1:, :] |= unknown_mask[:-1, :]
+        self.current_target = None
+        self.current_cluster_center = None
 
-        # Neighbour below
-        adjacent_unknown[:-1, :] |= unknown_mask[1:, :]
-
-        # Neighbour on the left
-        adjacent_unknown[:, 1:] |= unknown_mask[:, :-1]
-
-        # Neighbour on the right
-        adjacent_unknown[:, :-1] |= unknown_mask[:, 1:]
-
-        # 3. Detect ALL frontier cells
-        frontier_mask = free_mask & adjacent_unknown
-
-        # 4. Return frontier coordinates
-        frontiers = np.argwhere(frontier_mask)
-
-        return frontiers
-
-    def cluster_frontiers(self, frontiers, min_cluster_size=3):
-        """
-        Group connected frontier cells using 8-connectivity.
-
-        Args:
-            frontiers: Array of frontier coordinates (row, column).
-            min_cluster_size: Minimum number of cells required.
-
-        Returns:
-            List of frontier clusters.
-        """
-
-        if len(frontiers) == 0:
-            return []
-
-        # 1. Convert frontier coordinates into a set
-        remaining = set(map(tuple, frontiers.tolist()))
-
-        clusters = []
-
-        # 8 possible neighbour directions
-        directions = [
-            (-1, -1), (-1, 0), (-1, 1),
-            (0, -1),           (0, 1),
-            (1, -1),  (1, 0),  (1, 1)
-        ]
-
-        # 2. Explore all connected components
-        while remaining:
-
-            # Select a starting frontier cell
-            start = remaining.pop()
-
-            stack = [start]
-            cluster = [start]
-
-            # 3. Explore neighbouring frontier cells
-            while stack:
-
-                row, col = stack.pop()
-
-                for dr, dc in directions:
-
-                    neighbour = (row + dr, col + dc)
-
-                    if neighbour in remaining:
-
-                        remaining.remove(neighbour)
-
-                        stack.append(neighbour)
-                        cluster.append(neighbour)
-
-            # 4. Remove clusters that are too small
-            if len(cluster) >= min_cluster_size:
-
-                clusters.append(
-                    np.array(cluster, dtype=np.int32)
-                )
-
-        # 5. Sort clusters by decreasing size
-        clusters.sort(key=len, reverse=True)
-
-        return clusters
-
-    #Topic link for frontier reservation between agents
-    
+    # Frontier reservations
     def frontier_claim_cb(self, msg, agent_id):
         """Receive another agent's frontier reservation."""
 
         if msg.theta > 0.5:
-            self.frontier_claims[agent_id] = (msg.x, msg.y)
+            self.frontier_claims[agent_id] = (
+                msg.x, msg.y, self.get_clock().now()
+            )
         else:
             self.frontier_claims[agent_id] = None
 
@@ -967,9 +893,16 @@ class Agent(Node):
         resolution = self.map_msg.info.resolution
         claim_tolerance = 2.0 * resolution
 
+        now = self.get_clock().now()
         for agent_id, claim in self.frontier_claims.items():
 
             if claim is None:
+                continue
+
+            # A stopped agent cannot keep a reservation forever.
+            age = (now - claim[2]).nanoseconds / 1e9
+            if age < 0 or age >= CLAIM_TIMEOUT:
+                self.frontier_claims[agent_id] = None
                 continue
 
             # Lower robot ID has priority in case of conflict
@@ -1001,15 +934,8 @@ class Agent(Node):
         # Cells reachable by the robot with the safety margin
         reachable_mask = self.get_reachable_area()
 
-        # Maximum distance between a frontier and its approach point
-        max_approach_distance = (
-            self.robot_size / 2
-            + WALL_MARGIN
-            + resolution
-        )
-
         radius_cells = int(
-            np.ceil(max_approach_distance / resolution)
+            np.ceil(self.approach_distance / resolution)
         )
 
         best_distance = float("inf")
@@ -1019,13 +945,7 @@ class Agent(Node):
         # Evaluate every frontier cluster
         for cluster in clusters:
 
-            # Calculate cluster center in world coordinates
-            cluster_center = (
-                origin_x + (np.mean(cluster[:, 1]) + 0.5) * resolution,
-                origin_y + (
-                    self.h - 1 - np.mean(cluster[:, 0]) + 0.5
-                ) * resolution
-            )
+            cluster_center = self.cluster_center(cluster)
 
             # Skip clusters already assigned to a higher-priority robot
             if self.is_cluster_claimed(cluster_center):
@@ -1044,7 +964,7 @@ class Agent(Node):
                             np.hypot(dr, dc) * resolution
                         )
 
-                        if distance_to_frontier > max_approach_distance:
+                        if distance_to_frontier > self.approach_distance:
                             continue
 
                         row = frontier_row + dr
@@ -1077,7 +997,7 @@ class Agent(Node):
                 )
 
                 # Avoid selecting the robot's current position
-                if distance <= 0.75 * resolution:
+                if distance <= self.arrival_distance:
                     continue
 
                 if distance < best_distance:
@@ -1394,13 +1314,13 @@ class Agent(Node):
         # 1. FRONTIER DETECTION
         # --------------------------------------------------
 
-        frontiers = self.detect_frontiers()
+        frontiers = detect_frontiers(self.map)
 
         min_cluster_size = int(
             np.ceil(MIN_FRONTIER_LENGTH / resolution)
         )
 
-        clusters = self.cluster_frontiers(
+        clusters = cluster_frontiers(
             frontiers,
             min_cluster_size=min_cluster_size
         )
@@ -1412,27 +1332,7 @@ class Agent(Node):
         # 2. TARGET MANAGEMENT
         # --------------------------------------------------
 
-        target_reached_distance = 3.0 * resolution
-
-        # Check whether current target has been reached
-        if self.current_target is not None:
-
-            distance = np.hypot(
-                self.current_target[0] - self.x,
-                self.current_target[1] - self.y
-            )
-
-            if distance <= target_reached_distance:
-
-                self.current_target = None
-
-        # Release current assignment if a higher-priority agent owns it
-        if (
-            self.current_cluster_center is not None
-            and self.is_cluster_claimed(self.current_cluster_center)
-        ):
-            self.current_target = None
-            self.current_cluster_center = None
+        self.refresh_target(clusters)
 
         # --------------------------------------------------
         # 3. PATH PLANNING
@@ -1453,10 +1353,14 @@ class Agent(Node):
         # Select a new target only when necessary
         if self.current_target is None:
 
-            self.current_target,self.current_cluster_center = self.select_frontier_target(clusters)
+            self.current_target, self.current_cluster_center = self.select_frontier_target(clusters)
 
             if self.current_target is not None:
                 path = self.find_path(self.current_target)
+
+        if path is None:
+            self.current_target = None
+            self.current_cluster_center = None
 
         target = self.current_target
 

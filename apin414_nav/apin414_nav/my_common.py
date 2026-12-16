@@ -22,7 +22,8 @@ LOG_ODDS_MAX = 4.0
 OCCUPANCY_FREE_THRESHOLD = 45
 OCCUPANCY_OCCUPIED_THRESHOLD = 65
 
-MIN_FRONTIER_LENGTH = 0.1  # meters
+MIN_FRONTIER_LENGTH = 0.50  # metres, two cells at 0.25 m/cell
+CLAIM_TIMEOUT = 2.0  # seconds since the last reservation message
 
 # Navigation parameters
 LOOKAHEAD_DISTANCE = 0.35  # meters
