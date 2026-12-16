@@ -1,0 +1,29 @@
+# ROS 2 / colcon
+build/
+install/
+log/
+.ros/
+
+# Python et tests
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editeurs et fichiers locaux
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.env
+
+# Exports et enregistrements de simulation
+*.zip
+*.tar.gz
+*.db3
+*.mcap
